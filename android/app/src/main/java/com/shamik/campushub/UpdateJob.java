@@ -104,9 +104,18 @@ public class UpdateJob extends JobService {
                     JSONObject m = items.getJSONObject(i);
                     String id = m.optString("id", String.valueOf(i));
                     if (known.contains(id)) continue;
-                    String title = company(m.optString("subject", ""));
-                    titles.add(title);
-                    placementNotice(c, id, title, details(m.optString("body", "")), m.optString("email", ""));
+                    String subj = m.optString("subject", "");
+                    String body = ownText(m.optString("body", ""));
+                    String title = company(subj);
+                    String ppt = pptLine(body);
+                    if (ppt != null) {
+                        pptNotice(c, id, title, ppt);
+                    } else if (isReply(subj)) {
+                        continue;                    // plain replies don't notify
+                    } else {
+                        titles.add(title);
+                        placementNotice(c, id, title, details(body), m.optString("email", ""));
+                    }
                     shown++;
                 }
                 if (titles.size() > 1) summaryNotice(c, titles);
@@ -135,6 +144,48 @@ public class UpdateJob extends JobService {
         sp.edit().putBoolean("init", true).apply();
     }
 
+    static boolean isReply(String subject) {
+        return Pattern.compile("^\\s*((re|fwd?|fw)\\s*:\\s*)+", Pattern.CASE_INSENSITIVE).matcher(subject).find();
+    }
+
+    /** The sender's own words, without the quoted earlier mail. */
+    static String ownText(String body) {
+        Matcher m = Pattern.compile("\n[^\n]{0,20}On [^\n]{5,120}wrote:|-{3,}\\s*Forwarded message").matcher(body);
+        return m.find() && m.start() > 0 ? body.substring(0, m.start()) : body;
+    }
+
+    static final Pattern PPT = Pattern.compile("(?i)pre[- ]?placement talk|\\bPPT\\b");
+    static final Pattern PDATE = Pattern.compile(
+            "(?i)(\\d{1,2})(?:st|nd|rd|th)?\\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*,?\\s+(\\d{4})");
+    static final Pattern PTIME = Pattern.compile(
+            "(?i)\\d{1,2}[:.]\\d{2}\\s*[ap]\\.?\\s?m\\.?(?:\\s*[-–to]+\\s*\\d{1,2}[:.]\\d{2}\\s*[ap]\\.?\\s?m\\.?)?(?:\\s*onwards)?");
+
+    /** "11 Dec 2026 · 6:30 pm - 7:15 pm" for a Pre-Placement Talk mail, else null. */
+    static String pptLine(String body) {
+        Matcher k = PPT.matcher(body);
+        if (!k.find()) return null;
+        String seg = body.substring(Math.max(0, k.start() - 200), Math.min(body.length(), k.start() + 800));
+        Matcher d = PDATE.matcher(seg), t = PTIME.matcher(seg);
+        String date = d.find() ? d.group(1) + " " + d.group(2).substring(0, 1).toUpperCase() + d.group(2).substring(1, 3).toLowerCase() + " " + d.group(3) : null;
+        String time = t.find() ? t.group().replaceAll("\\s+", " ").replaceAll("[.,;]+$", "").trim() : null;
+        if (date == null && time == null) return null;
+        String line = date == null ? time : time == null ? date : date + " · " + time;
+        if (Pattern.compile("(?i)updated|reschedul|revised|now commence|postpone|preponed|changed").matcher(body.substring(0, Math.min(body.length(), 700))).find())
+            line = "Updated: " + line;
+        return line;
+    }
+
+    static void pptNotice(Context c, String id, String company, String when) {
+        Notification.Builder b = builder(c, CH_PLACE, "Placement")
+                .setContentTitle("PPT · " + company)
+                .setContentText(when)
+                .setSubText("Pre-Placement Talk")
+                .setStyle(new Notification.BigTextStyle().setBigContentTitle("PPT · " + company).bigText(when))
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true);
+        notifySafe(c, 1000 + (id.hashCode() & 0xffff), b);
+    }
+
     /** "Re: Final Placements | PWC AC" -> "PWC AC". */
     static String company(String subject) {
         String t = subject.replaceAll("(?i)^((re|fw|fwd)\\s*:\\s*)+", "").trim();
@@ -151,6 +202,15 @@ public class UpdateJob extends JobService {
     /** Picks the lines a student cares about: role, CTC, location, deadline, eligibility. */
     static String details(String body) {
         List<String> out = new ArrayList<>();
+        for (String line : body.split("\\n")) {      // the CTC line comes first, exactly as written
+            if (Pattern.compile("(?i)ctc(\\s+(offered|details|offer))?\\s*:").matcher(line).find()) {
+                String l = line.trim().replaceAll("\\s+", " ");
+                l = l.replaceAll("(?i)^.*?(?=(total\\s+)?ctc(\\s+(offered|details|offer))?\\s*:)", "")
+                        .split("(?i)(?=(job\\s+)?location\\s*:|eligibility\\s*:)")[0].trim();
+                if (l.length() > 110) l = l.substring(0, 107) + "…";
+                if (l.length() > 5) { out.add(l); break; }
+            }
+        }
         for (String line : body.split("\\n")) {
             Matcher m = KEY.matcher(line);
             if (m.find()) {
