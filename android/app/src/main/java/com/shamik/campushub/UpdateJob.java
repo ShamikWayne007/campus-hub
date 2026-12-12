@@ -12,6 +12,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Color;
 import android.os.Build;
 import android.text.TextUtils;
 
@@ -28,9 +29,11 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Runs about every 30 minutes, even when the app is closed. It asks the Google Apps Script
+ * Runs about every 15 minutes, even when the app is closed. It asks the Google Apps Script
  * project for placement mail and the timetable, and shows a notification when something new
  * arrives. It only reads; nothing is sent anywhere except these read requests.
  */
@@ -39,15 +42,21 @@ public class UpdateJob extends JobService {
     static final String API =
             "https://script.google.com/macros/s/AKfycbyGsf-U65UAVsrBwZEqJz_n3JqqulduFelRZqxacNC2xLRwSNRc5IdEhDqt0bTTXocrSA/exec";
     static final int JOB_ID = 4201;
-    static final String CHANNEL = "updates";
+    static final long EVERY = 15 * 60 * 1000L;
+    static final String CH_PLACE = "placement";
+    static final String CH_TT = "timetable";
+    static final String GROUP = "campus_hub_placement";
+    static final int ACCENT = Color.parseColor("#FF2D55");
 
     static void schedule(Context c) {
         JobScheduler js = (JobScheduler) c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
         if (js == null) return;
-        for (JobInfo j : js.getAllPendingJobs()) if (j.getId() == JOB_ID) return;
+        for (JobInfo j : js.getAllPendingJobs()) {
+            if (j.getId() == JOB_ID && j.getIntervalMillis() == EVERY) return;
+        }
         JobInfo info = new JobInfo.Builder(JOB_ID, new ComponentName(c, UpdateJob.class))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPeriodic(30 * 60 * 1000L)
+                .setPeriodic(EVERY)
                 .setPersisted(true)
                 .build();
         try {
@@ -77,27 +86,30 @@ public class UpdateJob extends JobService {
         SharedPreferences sp = c.getSharedPreferences("updates", Context.MODE_PRIVATE);
         boolean first = !sp.getBoolean("init", false);
 
-        // Placement mail: the script returns full details only for mail we haven't seen.
+        // Placement mail: the script returns full details only for mail we haven't seen yet.
         Set<String> known = new HashSet<>(sp.getStringSet("mail", new HashSet<String>()));
         JSONObject pm = new JSONObject();
         pm.put("known", new JSONArray(known));
         JSONObject r = new JSONObject(get("mail", pm));
         if (!r.has("error")) {
-            List<String> fresh = new ArrayList<>();
             JSONArray items = r.optJSONArray("items");
-            if (items != null) {
-                for (int i = 0; i < items.length(); i++) {
-                    JSONObject m = items.getJSONObject(i);
-                    fresh.add(m.optString("subject", "New mail"));
-                }
-            }
             Set<String> now = new HashSet<>();
             JSONArray ids = r.optJSONArray("ids");
             if (ids != null) for (int i = 0; i < ids.length(); i++) now.add(ids.getString(i));
             sp.edit().putStringSet("mail", now).apply();
-            if (!first && !fresh.isEmpty()) {
-                String title = fresh.size() == 1 ? "New placement mail" : fresh.size() + " new placement mails";
-                notify(c, 1, title, TextUtils.join("\n", fresh));
+            if (!first && items != null && items.length() > 0) {
+                List<String> titles = new ArrayList<>();
+                int shown = 0;
+                for (int i = 0; i < items.length() && shown < 6; i++) {
+                    JSONObject m = items.getJSONObject(i);
+                    String id = m.optString("id", String.valueOf(i));
+                    if (known.contains(id)) continue;
+                    String title = company(m.optString("subject", ""));
+                    titles.add(title);
+                    placementNotice(c, id, title, details(m.optString("body", "")), m.optString("email", ""));
+                    shown++;
+                }
+                if (titles.size() > 1) summaryNotice(c, titles);
             }
         }
 
@@ -113,11 +125,114 @@ public class UpdateJob extends JobService {
             String old = sp.getString("sched", null);
             sp.edit().putString("sched", h).apply();
             if (!first && old != null && !old.equals(h)) {
-                notify(c, 2, "Timetable updated", "The timetable or its remarks changed. Tap to see your classes.");
+                Notification.Builder b = builder(c, CH_TT, "Schedule")
+                        .setContentTitle("Timetable updated")
+                        .setContentText("Classes or remarks changed. Tap to see your week.");
+                notifySafe(c, 2, b);
             }
         }
 
         sp.edit().putBoolean("init", true).apply();
+    }
+
+    /** "Re: Final Placements | PWC AC" -> "PWC AC". */
+    static String company(String subject) {
+        String t = subject.replaceAll("(?i)^((re|fw|fwd)\\s*:\\s*)+", "").trim();
+        t = t.replaceAll("(?i)^(final|summer|lateral)?\\s*placements?\\s*(opportunit(y|ies))?\\s*[|:\\-–]\\s*", "").trim();
+        if (t.isEmpty()) t = subject.trim();
+        if (t.isEmpty()) t = "New placement mail";
+        return t.length() > 70 ? t.substring(0, 67) + "…" : t;
+    }
+
+    static final Pattern KEY = Pattern.compile(
+            "(?i)^\\s*(role|designation|profile|position|ctc|compensation|package|stipend|fixed|location|"
+                    + "job location|deadline|last date|apply by|registration|eligib|batch|date of)\\w*[^\\n]{0,110}");
+
+    /** Picks the lines a student cares about: role, CTC, location, deadline, eligibility. */
+    static String details(String body) {
+        List<String> out = new ArrayList<>();
+        for (String line : body.split("\\n")) {
+            Matcher m = KEY.matcher(line);
+            if (m.find()) {
+                String l = line.trim().replaceAll("\\s+", " ");
+                if (l.length() > 110) l = l.substring(0, 107) + "…";
+                if (!out.contains(l)) out.add(l);
+            }
+            if (out.size() >= 5) break;
+        }
+        if (out.isEmpty()) {
+            String b = body.trim().replaceAll("\\s+", " ");
+            out.add(b.length() > 220 ? b.substring(0, 217) + "…" : b);
+        }
+        return TextUtils.join("\n", out);
+    }
+
+    static void placementNotice(Context c, String id, String title, String details, String from) {
+        String first = details.contains("\n") ? details.substring(0, details.indexOf('\n')) : details;
+        Notification.Builder b = builder(c, CH_PLACE, "Placement")
+                .setContentTitle(title)
+                .setContentText(first)
+                .setSubText(from.isEmpty() ? "Placement" : from)
+                .setStyle(new Notification.BigTextStyle().setBigContentTitle(title).bigText(details))
+                .setGroup(GROUP)
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true);
+        notifySafe(c, 1000 + (id.hashCode() & 0xffff), b);
+    }
+
+    static void summaryNotice(Context c, List<String> titles) {
+        Notification.InboxStyle st = new Notification.InboxStyle()
+                .setBigContentTitle(titles.size() + " new placement opportunities");
+        for (String t : titles) st.addLine(t);
+        Notification.Builder b = builder(c, CH_PLACE, "Placement")
+                .setContentTitle(titles.size() + " new placement opportunities")
+                .setContentText(TextUtils.join(", ", titles))
+                .setStyle(st)
+                .setGroup(GROUP)
+                .setGroupSummary(true);
+        notifySafe(c, 999, b);
+    }
+
+    static Notification.Builder builder(Context c, String channel, String tab) {
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (Build.VERSION.SDK_INT >= 26 && nm != null) {
+            NotificationChannel p = new NotificationChannel(CH_PLACE, "Placement opportunities",
+                    NotificationManager.IMPORTANCE_HIGH);
+            p.setDescription("New mail from the placement team, with company, role and CTC");
+            p.enableLights(true);
+            p.setLightColor(ACCENT);
+            p.enableVibration(true);
+            nm.createNotificationChannel(p);
+            nm.createNotificationChannel(new NotificationChannel(CH_TT, "Timetable changes",
+                    NotificationManager.IMPORTANCE_DEFAULT));
+        }
+        Intent open = new Intent(c, MainActivity.class)
+                .putExtra(MainActivity.EXTRA_TAB, tab)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(c, tab.hashCode(), open,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(c, channel)
+                : new Notification.Builder(c);
+        b.setSmallIcon(R.drawable.ic_notify)
+                .setColor(ACCENT)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_EMAIL);
+        if (Build.VERSION.SDK_INT < 26) {
+            b.setPriority(CH_PLACE.equals(channel) ? Notification.PRIORITY_HIGH : Notification.PRIORITY_DEFAULT)
+                    .setDefaults(Notification.DEFAULT_ALL);
+        }
+        return b;
+    }
+
+    static void notifySafe(Context c, int id, Notification.Builder b) {
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        try {
+            nm.notify(id, b.build());
+        } catch (SecurityException ignored) {
+        }
     }
 
     static String get(String action, JSONObject payload) throws Exception {
@@ -142,32 +257,5 @@ public class UpdateJob extends JobService {
         StringBuilder b = new StringBuilder();
         for (byte x : d) b.append(String.format("%02x", x));
         return b.toString();
-    }
-
-    static void notify(Context c, int id, String title, String text) {
-        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm == null) return;
-        if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Campus Hub updates",
-                    NotificationManager.IMPORTANCE_DEFAULT));
-        }
-        Intent open = new Intent(c, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent pi = PendingIntent.getActivity(c, id, open,
-                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        Notification.Builder b = Build.VERSION.SDK_INT >= 26
-                ? new Notification.Builder(c, CHANNEL)
-                : new Notification.Builder(c);
-        String firstLine = text.contains("\n") ? text.substring(0, text.indexOf('\n')) : text;
-        b.setSmallIcon(R.drawable.ic_notify)
-                .setContentTitle(title)
-                .setContentText(firstLine)
-                .setStyle(new Notification.BigTextStyle().bigText(text))
-                .setContentIntent(pi)
-                .setAutoCancel(true);
-        try {
-            nm.notify(id, b.build());
-        } catch (SecurityException ignored) {
-        }
     }
 }
